@@ -264,16 +264,38 @@ def collect_self_test() -> dict:
     return {"ok": True, "snapshot": snap}
 
 
-def _foreground_title() -> str:
+def _foreground_info() -> tuple[int, str, str]:
+    """返回前台窗口的 (pid, 可执行文件名小写, 窗口标题)。"""
     try:
-        hwnd = ctypes.windll.user32.GetForegroundWindow()
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+        hwnd = user32.GetForegroundWindow()
         if not hwnd:
-            return ""
+            return 0, "", ""
+
         buf = ctypes.create_unicode_buffer(256)
-        ctypes.windll.user32.GetWindowTextW(hwnd, buf, 256)
-        return buf.value or ""
+        user32.GetWindowTextW(hwnd, buf, 256)
+        title = buf.value or ""
+
+        pid_val = ctypes.c_ulong(0)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid_val))
+        pid = int(pid_val.value)
+
+        exe_name = ""
+        if pid:
+            # PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            handle = kernel32.OpenProcess(0x1000, False, pid)
+            if handle:
+                try:
+                    exe_buf = ctypes.create_unicode_buffer(512)
+                    size = ctypes.c_ulong(512)
+                    if kernel32.QueryFullProcessImageNameW(handle, 0, exe_buf, ctypes.byref(size)):
+                        exe_name = Path(exe_buf.value).name.lower()
+                finally:
+                    kernel32.CloseHandle(handle)
+        return pid, exe_name, title
     except Exception:
-        return ""
+        return 0, "", ""
 
 
 class ContextHudApp:
@@ -399,7 +421,7 @@ class ContextHudApp:
         self.smart_hide = not self.smart_hide
         self._save_position()
         if not self.smart_hide:
-            self.root.deiconify()
+            self._show_hud()
 
     def copy_compact(self) -> None:
         self.root.clipboard_clear()
@@ -576,22 +598,32 @@ class ContextHudApp:
             self._render_detail()
             self._position_detail()
 
+    def _show_hud(self) -> None:
+        if self.root.state() == "withdrawn":
+            self.root.deiconify()
+        # Windows 下 overrideredirect 窗口恢复后需重设 topmost 并置前，否则可能被主窗口遮挡
+        self.root.attributes("-topmost", True)
+        self.root.lift()
+
+    def _hide_hud(self) -> None:
+        if self.root.state() != "withdrawn":
+            self.root.withdraw()
+            if self.detail_win is not None:
+                self.detail_win.destroy()
+                self.detail_win = None
+
     def _check_smart_visibility(self) -> None:
         if not self.smart_hide:
             return
-        title = _foreground_title()
+        pid, exe_name, title = _foreground_info()
         lower = title.lower()
+        is_self = pid == os.getpid()
         is_game = ("原神" in title) or ("genshin" in lower)
-        is_agy = "antigravity" in lower
-        if is_game or (title and not is_agy):
-            if self.root.state() != "withdrawn":
-                self.root.withdraw()
-                if self.detail_win is not None:
-                    self.detail_win.destroy()
-                    self.detail_win = None
+        is_agy = is_self or ("antigravity" in exe_name) or ("antigravity" in lower)
+        if is_game or ((exe_name or title) and not is_agy):
+            self._hide_hud()
         else:
-            if self.root.state() == "withdrawn":
-                self.root.deiconify()
+            self._show_hud()
 
     def _tick(self) -> None:
         self._check_smart_visibility()
