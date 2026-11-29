@@ -68,6 +68,36 @@ if os.name == "nt":
         _user32.GetSystemMetrics.argtypes = [ctypes.c_int]
         _user32.GetSystemMetrics.restype = ctypes.c_int
 
+        class _MONITORINFO(ctypes.Structure):
+            _fields_ = [
+                ("cbSize", wintypes.DWORD),
+                ("rcMonitor", wintypes.RECT),
+                ("rcWork", wintypes.RECT),
+                ("dwFlags", wintypes.DWORD),
+            ]
+
+        _MONITORENUMPROC = ctypes.WINFUNCTYPE(
+            wintypes.BOOL,
+            wintypes.HMONITOR,
+            wintypes.HDC,
+            ctypes.POINTER(wintypes.RECT),
+            wintypes.LPARAM,
+        )
+
+        _user32.EnumDisplayMonitors.argtypes = [
+            wintypes.HDC,
+            ctypes.POINTER(wintypes.RECT),
+            _MONITORENUMPROC,
+            wintypes.LPARAM,
+        ]
+        _user32.EnumDisplayMonitors.restype = wintypes.BOOL
+
+        _user32.GetMonitorInfoW.argtypes = [
+            wintypes.HMONITOR,
+            ctypes.POINTER(_MONITORINFO),
+        ]
+        _user32.GetMonitorInfoW.restype = wintypes.BOOL
+
         _kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
         _kernel32.OpenProcess.restype = wintypes.HANDLE
 
@@ -158,10 +188,16 @@ def fmt_tok(n: int) -> str:
 
 def _read_active_state() -> dict | None:
     app_data = _app_data_dir()
-    candidates = [
-        RUNTIME_DIR / "active_state.json",
-        app_data / "plugin_data" / "context-window" / "active_state.json",
-    ]
+    candidates = []
+    plugin_data = os.environ.get("PLUGIN_DATA", "").strip()
+    if plugin_data:
+        candidates.append(Path(plugin_data) / "active_state.json")
+    candidates.extend(
+        [
+            RUNTIME_DIR / "active_state.json",
+            app_data / "plugin_data" / "context-window" / "active_state.json",
+        ]
+    )
     best = None
     for p in candidates:
         try:
@@ -178,35 +214,36 @@ def _read_active_state() -> dict | None:
 
 def _find_latest_transcript() -> tuple[str, Path] | None:
     brain = _app_data_dir() / "brain"
-    if not brain.is_dir():
-        return None
     latest_mtime = -1.0
     latest_pair: tuple[str, Path] | None = None
-    try:
-        for ent in brain.iterdir():
-            if not ent.is_dir() or not ID_RE.match(ent.name):
-                continue
-            tp = ent / ".system_generated" / "logs" / "transcript.jsonl"
-            try:
-                st = tp.stat()
-                if st.st_mtime > latest_mtime:
-                    latest_mtime = st.st_mtime
-                    latest_pair = (ent.name, tp)
-            except Exception:
-                pass
-    except Exception:
-        return None
+    if brain.is_dir():
+        try:
+            for ent in brain.iterdir():
+                if not ent.is_dir() or not ID_RE.match(ent.name):
+                    continue
+                tp = ent / ".system_generated" / "logs" / "transcript.jsonl"
+                try:
+                    st = tp.stat()
+                    if st.st_mtime > latest_mtime:
+                        latest_mtime = st.st_mtime
+                        latest_pair = (ent.name, tp)
+                except Exception:
+                    pass
+        except Exception:
+            pass
 
     active = _read_active_state()
     if active and ID_RE.match(str(active.get("activeConversationId", ""))):
         cid = str(active["activeConversationId"])
-        tp_raw = str(active.get("activeTranscriptPath") or "")
-        tp = Path(tp_raw) if tp_raw else (brain / cid / ".system_generated" / "logs" / "transcript.jsonl")
+        tp_raw = str(active.get("activeTranscriptPath") or "").strip()
+        if tp_raw and cid in tp_raw:
+            tp = Path(tp_raw)
+        else:
+            tp = brain / cid / ".system_generated" / "logs" / "transcript.jsonl"
         try:
-            if tp.is_file():
-                act_ts = float(active.get("updatedTs", 0))
-                if latest_pair is None or act_ts >= latest_mtime - 2.0:
-                    return (cid, tp)
+            act_ts = float(active.get("updatedTs", 0))
+            if latest_pair is None or act_ts >= latest_mtime - 2.0:
+                return (cid, tp)
         except Exception:
             pass
     return latest_pair
@@ -388,19 +425,69 @@ def _foreground_info() -> tuple[set[int], set[str], list[str]]:
     return pids, exes, titles
 
 
-def _virtual_screen_bounds(root: tk.Tk) -> tuple[int, int, int, int]:
-    """返回虚拟屏幕边界 (left, top, right, bottom)，支持多显示器。"""
+def _monitor_work_areas(root: tk.Tk) -> list[tuple[int, int, int, int]]:
+    """返回所有当前在线显示器的实际工作区列表 [(left, top, right, bottom), ...]。"""
+    areas: list[tuple[int, int, int, int]] = []
     if _WIN32_READY:
         try:
-            vx = int(_user32.GetSystemMetrics(76))  # SM_XVIRTUALSCREEN
-            vy = int(_user32.GetSystemMetrics(77))  # SM_YVIRTUALSCREEN
-            vw = int(_user32.GetSystemMetrics(78))  # SM_CXVIRTUALSCREEN
-            vh = int(_user32.GetSystemMetrics(79))  # SM_CYVIRTUALSCREEN
-            if vw > 0 and vh > 0:
-                return vx, vy, vx + vw, vy + vh
+            def _cb(hmon, _hdc, _lprect, _lparam):
+                mi = _MONITORINFO()
+                mi.cbSize = ctypes.sizeof(_MONITORINFO)
+                if _user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+                    r = mi.rcWork
+                    if r.right > r.left and r.bottom > r.top:
+                        areas.append((int(r.left), int(r.top), int(r.right), int(r.bottom)))
+                return True
+
+            _user32.EnumDisplayMonitors(None, None, _MONITORENUMPROC(_cb), 0)
         except Exception:
-            pass
-    return 0, 0, root.winfo_screenwidth(), root.winfo_screenheight()
+            areas = []
+    if not areas:
+        areas.append((0, 0, root.winfo_screenwidth(), root.winfo_screenheight()))
+    return areas
+
+
+def _is_rect_visible_on_monitors(
+    x: int,
+    y: int,
+    w: int,
+    h: int,
+    areas: list[tuple[int, int, int, int]],
+    min_vis_w: int = 80,
+    min_vis_h: int = 24,
+) -> bool:
+    """检查窗口矩形是否与至少一个真实显示器工作区存在足够可见的相交区域。"""
+    x2 = x + max(1, w)
+    y2 = y + max(1, h)
+    for left, top, right, bottom in areas:
+        ix = min(x2, right) - max(x, left)
+        iy = min(y2, bottom) - max(y, top)
+        if ix >= min_vis_w and iy >= min_vis_h:
+            return True
+    return False
+
+
+def _work_area_for_point(
+    px: int,
+    py: int,
+    areas: list[tuple[int, int, int, int]],
+) -> tuple[int, int, int, int]:
+    """返回包含点 (px, py) 的显示器工作区；若不在任何屏内则选最近工作区。"""
+    for area in areas:
+        left, top, right, bottom = area
+        if left <= px < right and top <= py < bottom:
+            return area
+    best = areas[0]
+    best_dist = float("inf")
+    for area in areas:
+        left, top, right, bottom = area
+        dx = 0 if left <= px <= right else min(abs(px - left), abs(px - right))
+        dy = 0 if top <= py <= bottom else min(abs(py - top), abs(py - bottom))
+        d2 = dx * dx + dy * dy
+        if d2 < best_dist:
+            best_dist = d2
+            best = area
+    return best
 
 
 def _set_win32_topmost_noactivate(widget: tk.Misc) -> None:
@@ -509,8 +596,11 @@ class ContextHudApp:
                 d = json.loads(POS_FILE.read_text(encoding="utf-8"))
                 self.smart_hide = bool(d.get("smart_hide", False))
                 px, py = int(d.get("x", x)), int(d.get("y", y))
-                vl, vt, vr, vb = _virtual_screen_bounds(self.root)
-                if vl <= px <= vr - 80 and vt <= py <= vb - 36:
+                self.root.update_idletasks()
+                hw = max(220, self.root.winfo_reqwidth())
+                hh = max(32, self.root.winfo_reqheight())
+                areas = _monitor_work_areas(self.root)
+                if _is_rect_visible_on_monitors(px, py, hw, hh, areas):
                     x, y = px, py
         except Exception:
             pass
@@ -521,8 +611,10 @@ class ContextHudApp:
         try:
             if not self._hidden and self.root.state() != "withdrawn":
                 cx, cy = self.root.winfo_x(), self.root.winfo_y()
-                vl, vt, vr, vb = _virtual_screen_bounds(self.root)
-                if vl <= cx <= vr - 40 and vt <= cy <= vb - 24:
+                hw = max(220, self.root.winfo_width() or self.root.winfo_reqwidth())
+                hh = max(32, self.root.winfo_height() or self.root.winfo_reqheight())
+                areas = _monitor_work_areas(self.root)
+                if _is_rect_visible_on_monitors(cx, cy, hw, hh, areas, min_vis_w=40, min_vis_h=20):
                     self._pos = (cx, cy)
             RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
             POS_FILE.write_text(
@@ -699,7 +791,9 @@ class ContextHudApp:
         menu.update_idletasks()
         mw = menu.winfo_reqwidth()
         mh = menu.winfo_reqheight()
-        vl, vt, vr, vb = _virtual_screen_bounds(self.root)
+        vl, vt, vr, vb = _work_area_for_point(
+            event.x_root, event.y_root, _monitor_work_areas(self.root)
+        )
         mx = event.x_root
         my = event.y_root
         if mx + mw > vr - 6:
@@ -718,15 +812,17 @@ class ContextHudApp:
             return
         self.root.update_idletasks()
         self.detail_win.update_idletasks()
-        x = self.root.winfo_x()
-        y = self.root.winfo_y() + self.root.winfo_height() + 4
+        rx = self.root.winfo_x()
+        ry = self.root.winfo_y()
+        x = rx
+        y = ry + self.root.winfo_height() + 4
         dw = max(280, self.detail_win.winfo_reqwidth())
         dh = max(140, self.detail_win.winfo_reqheight())
-        vl, vt, vr, vb = _virtual_screen_bounds(self.root)
+        vl, vt, vr, vb = _work_area_for_point(rx, ry, _monitor_work_areas(self.root))
         if x + dw > vr - 8:
             x = max(vl + 8, vr - dw - 8)
         if y + dh > vb - 8:
-            y = max(vt + 8, self.root.winfo_y() - dh - 4)
+            y = max(vt + 8, ry - dh - 4)
         self.detail_win.geometry(f"+{x}+{y}")
 
     def _toggle_detail(self) -> None:
@@ -785,7 +881,7 @@ class ContextHudApp:
             if steps:
                 c = tk.Canvas(box, width=246, height=38, bg="#151820", highlightthickness=0)
                 c.pack(pady=(0, 8))
-                max_t = max((s["usedTokens"] for s in steps), default=1)
+                max_t = max(1, max((s["usedTokens"] for s in steps), default=1))
                 bw = 20
                 gap = 4
                 for i, s in enumerate(steps):
@@ -822,21 +918,42 @@ class ContextHudApp:
             bg="#262b36", fg="#f87171", bd=0, padx=7, pady=3, font=("Microsoft YaHei UI", 8), cursor="hand2"
         ).pack(side="right")
 
+    def _reset_empty_ui(self, label: str = "等待首笔账单…") -> None:
+        self.last_snap = None
+        self.lbl_icon.configure(fg="#34d399")
+        self.lbl_main.configure(text=label)
+        self.lbl_cache.configure(text="", fg="#38bdf8")
+        self.bar_canvas.coords(self.bar_rect, 0, 0, 0, 3)
+        self.bar_canvas.itemconfig(self.bar_rect, fill="#34d399")
+        if self.detail_win is not None:
+            self._render_detail()
+            self._position_detail()
+
     def _refresh_data(self) -> None:
         pair = _find_latest_transcript()
         if not pair:
+            if self.last_snap is not None or self.last_sig is not None:
+                self.last_sig = None
+                self._reset_empty_ui("等待对话…")
             return
         conv_id, tp = pair
+        limit_ov = LIMIT_PRESETS[self.limit_idx]
         try:
             st = tp.stat()
+            sig = (conv_id, st.st_mtime, st.st_size, limit_ov)
         except Exception:
+            sig = (conv_id, -1.0, -1, limit_ov)
+            if sig != self.last_sig:
+                self.last_sig = sig
+                self._reset_empty_ui("等待首笔账单…")
             return
-        limit_ov = LIMIT_PRESETS[self.limit_idx]
-        sig = (conv_id, st.st_mtime, st.st_size, limit_ov)
+
         if sig == self.last_sig:
             return
         snap = parse_transcript_snapshot(conv_id, tp, limit_ov)
         if not snap:
+            self.last_sig = sig
+            self._reset_empty_ui("等待首笔账单…")
             return
         self.last_sig = sig
         self.last_snap = snap
@@ -907,12 +1024,20 @@ class ContextHudApp:
             self._hide_hud()
 
     def _visibility_tick(self) -> None:
-        self._check_smart_visibility()
-        self.root.after(250, self._visibility_tick)
+        try:
+            self._check_smart_visibility()
+        except Exception:
+            pass
+        finally:
+            self.root.after(250, self._visibility_tick)
 
     def _data_tick(self) -> None:
-        self._refresh_data()
-        self.root.after(1200, self._data_tick)
+        try:
+            self._refresh_data()
+        except Exception:
+            pass
+        finally:
+            self.root.after(1200, self._data_tick)
 
     def run(self) -> None:
         self.root.mainloop()

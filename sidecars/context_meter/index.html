@@ -337,7 +337,7 @@
     </div>
     <div class="bar-wrap">
       <div id="bar-fill" class="bar-fill" style="width:0%"></div>
-      <div id="comfort-tick" class="comfort-tick" title="实战舒适区参考线 (300K)" hidden></div>
+      <div id="comfort-tick" class="comfort-tick" title="实战舒适区参考线" hidden></div>
     </div>
     <div class="bar-sub">
       <span id="remaining-txt">剩余 -</span>
@@ -410,6 +410,8 @@ const initialConvId = qs.get('conversationId') || '';
 let selectedConvId = initialConvId;
 let followActive = !initialConvId;
 let limitOverride = 0;
+let loadSeq = 0;
+let hudSupported = true;
 
 const $ = (id) => document.getElementById(id);
 
@@ -522,16 +524,20 @@ function renderContext(d) {
       : 'linear-gradient(90deg, #10b981, var(--cyan))';
 
   const tick = $('comfort-tick');
-  if (d.comfortTokens > 0 && d.comfortTokens < d.limitTokens) {
+  const comfortTok = Number(d.comfortTokens || 0);
+  if (comfortTok > 0 && comfortTok < d.limitTokens) {
     tick.hidden = false;
-    tick.style.left = ((d.comfortTokens / d.limitTokens) * 100).toFixed(2) + '%';
+    tick.style.left = ((comfortTok / d.limitTokens) * 100).toFixed(2) + '%';
+    tick.title = `实战舒适区参考线 (${fmtTok(comfortTok)})`;
   } else {
     tick.hidden = true;
   }
 
   const remain = Math.max(0, d.limitTokens - d.usedTokens);
   $('remaining-txt').textContent = `剩余 ${fmtTok(remain)} · 更新于 ${fmtTime(d.updatedAt)}`;
-  $('comfort-txt').textContent = d.usedTokens >= d.comfortTokens ? '💡 超过 300K 舒适区，可考虑 /compact' : '';
+  $('comfort-txt').textContent = (comfortTok > 0 && d.usedTokens >= comfortTok)
+    ? `💡 超过 ${fmtTok(comfortTok)} 舒适区，可考虑 /compact`
+    : '';
   $('checkpoint-note').hidden = !d.isPostCheckpoint;
 
   const hitPct = (d.cacheHitRate * 100).toFixed(1) + '%';
@@ -567,7 +573,10 @@ function renderConversations(listData) {
     box.innerHTML = '<div class="empty">暂无会话日志</div>';
     return;
   }
-  box.innerHTML = convs.slice(0, 12).map((c) => {
+  const ranked = [...convs]
+    .sort((a, b) => (b.usedTokens - a.usedTokens) || (Date.parse(b.updatedAt || 0) - Date.parse(a.updatedAt || 0)))
+    .slice(0, 12);
+  box.innerHTML = ranked.map((c) => {
     const isSel = c.conversationId === selectedConvId;
     const pct = (c.usageRatio * 100).toFixed(1) + '%';
     return `<div class="conv-item ${isSel ? 'selected' : ''}" data-id="${esc(c.conversationId)}">
@@ -604,6 +613,7 @@ function renderConversations(listData) {
 }
 
 async function loadAll() {
+  const seq = ++loadSeq;
   try {
     const params = new URLSearchParams();
     if (followActive) {
@@ -618,17 +628,33 @@ async function loadAll() {
       fetch('/api/context?' + params.toString()),
       fetch('/api/conversations'),
     ]);
-    if (ctxRes.ok) renderContext(await ctxRes.json());
-    if (listRes.ok) renderConversations(await listRes.json());
+    if (seq !== loadSeq) return;
+    const [ctxData, listData] = await Promise.all([
+      ctxRes.ok ? ctxRes.json() : Promise.resolve(null),
+      listRes.ok ? listRes.json() : Promise.resolve(null),
+    ]);
+    if (seq !== loadSeq) return;
+    if (ctxData) renderContext(ctxData);
+    if (listData) renderConversations(listData);
   } catch (err) {
     console.error('loadAll error:', err);
   }
 }
 
-function renderHudBtn(running) {
+function renderHudBtn(running, supported = hudSupported) {
+  hudSupported = supported !== false;
   const btn = $('btn-hud');
+  if (!hudSupported) {
+    btn.classList.remove('active');
+    btn.disabled = true;
+    btn.textContent = '📌 悬浮条 (仅 Windows)';
+    btn.title = '桌面悬浮条快捷开关当前仅支持 Windows 平台';
+    return;
+  }
+  btn.disabled = false;
   btn.classList.toggle('active', Boolean(running));
   btn.textContent = running ? '📌 悬浮条: 开' : '📌 桌面悬浮条';
+  btn.title = '在桌面右上角开启/关闭置顶迷你进度胶囊';
 }
 
 async function syncHudStatus() {
@@ -636,7 +662,7 @@ async function syncHudStatus() {
     const res = await fetch('/api/hud');
     if (res.ok) {
       const d = await res.json();
-      renderHudBtn(d.running);
+      renderHudBtn(d.running, d.supported !== false);
     }
   } catch {
     // 忽略瞬时探测异常
@@ -644,6 +670,7 @@ async function syncHudStatus() {
 }
 
 $('btn-hud').addEventListener('click', async () => {
+  if (!hudSupported) return;
   const btn = $('btn-hud');
   btn.disabled = true;
   try {
@@ -657,10 +684,10 @@ $('btn-hud').addEventListener('click', async () => {
     });
     if (res.ok) {
       const d = await res.json();
-      renderHudBtn(d.running);
+      renderHudBtn(d.running, d.supported !== false);
     }
   } finally {
-    btn.disabled = false;
+    if (hudSupported) btn.disabled = false;
   }
 });
 

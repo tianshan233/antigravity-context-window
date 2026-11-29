@@ -4,16 +4,16 @@
 [![Antigravity](https://img.shields.io/badge/Antigravity-2.0%20Plugin-emerald.svg)](#)
 [![Release](https://img.shields.io/github/v/release/tianshan233/antigravity-context-window)](https://github.com/tianshan233/antigravity-context-window/releases)
 
-**Antigravity 原生上下文窗口实时可视化插件**——直接读取本地 `transcript.jsonl` 官方账单字段（零推测），提供「对话内零 Token 状态条 + Sidecar 辅助面板 + 桌面置顶迷你悬浮窗（HUD）」三层互补监控方案。
+**Antigravity 原生上下文窗口实时可视化插件**——直接读取本地 `transcript.jsonl` 官方账单字段（零推测），提供「对话内状态条 + Sidecar 辅助面板 + 桌面置顶迷你悬浮窗（HUD）」三层互补监控方案。
 
 ---
 
 ## 核心特性
 
-1. **对话内零 Token 状态条（Zero-Token Inline Meter）**
-   - 通过 `hooks.json` 在每轮新消息触发 `PreInvocation` 时，注入仅用户可见的 `user_markdown` 进度胶囊。
-   - `systemMessage` 置空，**模型完全不可见，不消耗任何 Token，不破坏前缀缓存（Prefix Cache）**。
-   - 同一轮内多次工具调用自动去重，仅在跨越 `150K` 台阶或突破警戒阈值时提醒 `/compact`。
+1. **对话内轻量状态条（Inline Meter）**
+   - 通过 `hooks.json` 在每轮新消息触发 `PreInvocation` 时注入一行实时上下文进度胶囊。
+   - 同一轮内多次工具调用自动去重，仅在跨越 `150K` 台阶或突破警戒阈值时提醒 `/compact`，且在 `/compact` 用量回落后自动重新启用告警。
+   - **Token 与通道说明**：为规避部分 Antigravity 语言服务器版本对 `metadata.user_markdown` 的反射异常，默认 `inline_channel` 为 `"system_message"`（每轮注入一行轻量系统提示，约消耗 20~40 Tokens）。若希望**完全零 Token 扰动**，可将 `inline_mode` 设为 `"off"`（仅使用 Sidecar 面板与桌面 HUD），或在已修复该问题的宿主版本中手动设为 `"inline_channel": "user_markdown"`。
 
 2. **右侧辅助面板（Sidecar UI）**
    - 位于 `sidecars/context_meter/`，实时展示当前对话上下文占用、前缀缓存命中率、每步 Token 增长柱状图与历史会话排行。
@@ -52,7 +52,7 @@
 
 ### 方式一：下载 Release 压缩包（推荐，无需 Git）
 
-1. 前往 [Releases](https://github.com/tianshan233/antigravity-context-window/releases) 下载最新的 `context-window-v1.0.0.zip`。
+1. 前往 [Releases](https://github.com/tianshan233/antigravity-context-window/releases) 下载最新的 `context-window-v1.1.0.zip`（或最新正式版）。
 2. 解压到 Antigravity 插件目录：
    - **Windows**：`%USERPROFILE%\.gemini\config\plugins\context-window`
    - **macOS / Linux**：`~/.gemini/config/plugins/context-window`
@@ -74,6 +74,7 @@ git clone https://github.com/tianshan233/antigravity-context-window.git "$HOME/.
 ```json
 {
   "inline_mode": "every_turn",
+  "inline_channel": "system_message",
   "warn_ratio": 0.75,
   "comfort_tokens": 300000,
   "step_jump_alert_tokens": 150000,
@@ -88,7 +89,8 @@ git clone https://github.com/tianshan233/antigravity-context-window.git "$HOME/.
 
 | 配置项 | 说明 | 可选值 / 默认值 |
 | :--- | :--- | :--- |
-| `inline_mode` | 对话内状态条注入模式 | `"every_turn"`（每轮显示）/ `"warn_only"`（仅预警）/ `"off"`（关闭注入，仍同步状态） |
+| `inline_mode` | 对话内状态条注入模式 | `"every_turn"`（每轮显示）/ `"warn_only"`（仅预警）/ `"off"`（关闭注入，纯 Sidecar + HUD 零 Token） |
+| `inline_channel` | 内联状态条注入通道 | `"system_message"`（默认安全兼容，每条约 20~40 Tokens）/ `"user_markdown"`（实验性仅用户可见零 Token 通道） |
 | `warn_ratio` | 红色高占用警戒比例 | `0.75`（75%） |
 | `comfort_tokens` | 实战舒适线（超出后建议 `/compact`） | `300000` |
 | `step_jump_alert_tokens` | 单步/跨台阶额外提醒步长 | `150000` |

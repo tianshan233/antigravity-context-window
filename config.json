@@ -1,5 +1,6 @@
 {
-  "inline_mode": "warn_only",
+  "inline_mode": "every_turn",
+  "inline_channel": "system_message",
   "warn_ratio": 0.75,
   "comfort_tokens": 300000,
   "step_jump_alert_tokens": 150000,

@@ -283,15 +283,21 @@ function resolveTargetConversation(requestedId) {
   const active = readActiveState();
 
   if (active?.activeConversationId && ID_RE.test(active.activeConversationId)) {
-    const tp =
-      active.activeTranscriptPath && existsSync(active.activeTranscriptPath)
+    const cid = active.activeConversationId;
+    const activePath =
+      typeof active.activeTranscriptPath === 'string' &&
+      active.activeTranscriptPath.includes(cid) &&
+      existsSync(active.activeTranscriptPath)
         ? active.activeTranscriptPath
-        : join(brainDir, active.activeConversationId, '.system_generated', 'logs', 'transcript.jsonl');
-    if (existsSync(tp)) {
-      const activeTsMs = (active.updatedTs || 0) * 1000;
+        : join(brainDir, cid, '.system_generated', 'logs', 'transcript.jsonl');
+    const activeTsMs = (active.updatedTs || 0) * 1000;
+    if (existsSync(activePath)) {
       if (!latestFile || activeTsMs >= latestFile.mtimeMs - 2000) {
-        return { conversationId: active.activeConversationId, transcriptPath: tp, source: 'active_hook' };
+        return { conversationId: cid, transcriptPath: activePath, source: 'active_hook' };
       }
+    } else if (!latestFile || activeTsMs >= latestFile.mtimeMs - 2000) {
+      // 刚切换到尚无 transcript 的新会话时，不回退错配成旧会话日志
+      return { conversationId: cid, transcriptPath: activePath, source: 'active_hook_pending' };
     }
   }
 
@@ -389,14 +395,32 @@ app.api('/api/conversations', async () => {
 }, 'GET');
 
 const HUD_SCRIPT_PATH = join(PLUGIN_ROOT, 'hud', 'context_hud.pyw');
+const HUD_SUPPORTED = process.platform === 'win32';
 let hudStatusCache = { checkedAt: 0, running: false };
 
+// 精准匹配运行当前插件 HUD 脚本的 Python 解释器进程（排除探测进程自身、编辑器与 --self-test）
+const PS_FIND_HUD_PROCS = [
+  "$target = [System.IO.Path]::GetFullPath($env:AGY_HUD_SCRIPT).ToLowerInvariant()",
+  "$procs = Get-CimInstance Win32_Process | Where-Object {",
+  "  $_.ProcessId -ne $PID -and",
+  "  $_.Name -match '^(pythonw?|pyw?)\\.exe$' -and",
+  "  $_.CommandLine -and",
+  "  $_.CommandLine -notmatch '(^|\\s)--self-test(\\s|$)' -and",
+  "  $_.CommandLine.ToLowerInvariant().Replace('/', '\\').Contains($target)",
+  "}",
+].join('; ');
+
 function execPs(command) {
+  if (!HUD_SUPPORTED) return Promise.resolve('');
   return new Promise((resolve) => {
     execFile(
       'powershell.exe',
       ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', command],
-      { timeout: 3000, windowsHide: true },
+      {
+        timeout: 4000,
+        windowsHide: true,
+        env: { ...process.env, AGY_HUD_SCRIPT: HUD_SCRIPT_PATH },
+      },
       (err, stdout) => {
         if (err) return resolve('');
         resolve(String(stdout || '').trim());
@@ -406,13 +430,12 @@ function execPs(command) {
 }
 
 async function isHudRunning(force = false) {
+  if (!HUD_SUPPORTED) return false;
   const now = Date.now();
   if (!force && now - hudStatusCache.checkedAt < 2000) {
     return hudStatusCache.running;
   }
-  const out = await execPs(
-    "if (Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*context_hud.pyw*' }) { '1' } else { '0' }",
-  );
+  const out = await execPs(`${PS_FIND_HUD_PROCS}; if ($procs) { '1' } else { '0' }`);
   const running = out === '1';
   hudStatusCache = { checkedAt: now, running };
   return running;
@@ -447,31 +470,54 @@ function spawnHudExecutable(exe) {
 }
 
 async function startHud() {
+  if (!HUD_SUPPORTED) {
+    return { supported: false, running: false, error: 'unsupported-platform' };
+  }
   if (!existsSync(HUD_SCRIPT_PATH)) {
-    return { running: false, error: 'hud-script-missing' };
+    return { supported: true, running: false, error: 'hud-script-missing' };
   }
   if (await isHudRunning(true)) {
-    return { running: true };
+    return { supported: true, running: true };
   }
   const ok = (await spawnHudExecutable('pythonw')) || (await spawnHudExecutable('python'));
-  if (!ok) return { running: false, error: 'spawn-failed' };
-  await new Promise((r) => setTimeout(r, 350));
-  return { running: await isHudRunning(true) };
+  if (!ok) return { supported: true, running: false, error: 'spawn-failed' };
+  for (let i = 0; i < 6; i++) {
+    await new Promise((r) => setTimeout(r, 250));
+    if (await isHudRunning(true)) {
+      return { supported: true, running: true };
+    }
+  }
+  return { supported: true, running: false, error: 'start-unconfirmed' };
 }
 
 async function stopHud() {
+  if (!HUD_SUPPORTED) {
+    return { supported: false, running: false, error: 'unsupported-platform' };
+  }
   await execPs(
-    "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*context_hud.pyw*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }",
+    `${PS_FIND_HUD_PROCS}; $procs | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`,
   );
-  hudStatusCache = { checkedAt: Date.now(), running: false };
-  return { running: false };
+  for (let i = 0; i < 6; i++) {
+    await new Promise((r) => setTimeout(r, 200));
+    const stillRunning = await isHudRunning(true);
+    if (!stillRunning) {
+      return { supported: true, running: false };
+    }
+  }
+  return { supported: true, running: true, error: 'stop-unconfirmed' };
 }
 
 app.api('/api/hud', async () => {
-  return { running: await isHudRunning(false) };
+  if (!HUD_SUPPORTED) {
+    return { supported: false, running: false, reason: 'windows-only' };
+  }
+  return { supported: true, running: await isHudRunning(false) };
 }, 'GET');
 
 app.api('/api/hud', async (data) => {
+  if (!HUD_SUPPORTED) {
+    return { supported: false, running: false, error: 'unsupported-platform' };
+  }
   const action = String(data?.action || 'toggle');
   const current = await isHudRunning(true);
   if (action === 'start' || (action === 'toggle' && !current)) {
@@ -480,7 +526,7 @@ app.api('/api/hud', async (data) => {
   if (action === 'stop' || (action === 'toggle' && current)) {
     return stopHud();
   }
-  return { running: current };
+  return { supported: true, running: current };
 }, 'POST');
 
 app.run();
