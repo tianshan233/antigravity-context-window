@@ -1,0 +1,21 @@
+{
+  "command": "node",
+  "args": ["main.mjs"],
+  "restart_policy": "always",
+  "display_name": "上下文窗口",
+  "description": "实时监控当前对话与历史会话的上下文窗口占用、前缀缓存命中率与每步 Token 增长趋势。",
+  "has_web_ui": true,
+  "agent_permissions": {
+    "allows_user_interactions": false
+  },
+  "ui_config": {
+    "display_name": "上下文窗口",
+    "views": [
+      {
+        "path": "/",
+        "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
+        "title": "上下文窗口"
+      }
+    ]
+  }
+}

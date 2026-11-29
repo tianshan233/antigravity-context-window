@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="ringGrad" x1="16" y1="16" x2="112" y2="112" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#34d399" />
+      <stop offset="55%" stop-color="#10b981" />
+      <stop offset="100%" stop-color="#059669" />
+    </linearGradient>
+    <linearGradient id="leafGrad" x1="40" y1="36" x2="88" y2="92" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#6ee7b7" />
+      <stop offset="100%" stop-color="#10b981" />
+    </linearGradient>
+  </defs>
+  <!-- Background gauge track (10%+ outer margin) -->
+  <circle cx="64" cy="64" r="44" fill="none" stroke="#64748b" stroke-opacity="0.28" stroke-width="10" stroke-linecap="round"
+    stroke-dasharray="220 277" transform="rotate(135 64 64)" />
+  <!-- Active gauge arc -->
+  <circle cx="64" cy="64" r="44" fill="none" stroke="url(#ringGrad)" stroke-width="10" stroke-linecap="round"
+    stroke-dasharray="155 277" transform="rotate(135 64 64)" />
+  <!-- Center leaf motif -->
+  <path d="M64 36 C79 36, 89 48, 88 64 C87 79, 75 88, 62 88 C51 88, 42 79, 42 66 C42 50, 52 36, 64 36 Z" fill="url(#leafGrad)" fill-opacity="0.92" />
+  <path d="M64 44 C64 58, 63 72, 57 86" fill="none" stroke="#064e3b" stroke-width="3.2" stroke-linecap="round" />
+  <path d="M63 60 L74 52 M62 71 L75 65 M62 64 L52 57" fill="none" stroke="#064e3b" stroke-width="2.6" stroke-linecap="round" />
+  <!-- Bottom indicator dot -->
+  <circle cx="64" cy="108" r="4" fill="#34d399" />
+</svg>

@@ -1,0 +1,12 @@
+{
+  "inline_mode": "warn_only",
+  "warn_ratio": 0.75,
+  "comfort_tokens": 300000,
+  "step_jump_alert_tokens": 150000,
+  "model_limits": {
+    "claude": 200000,
+    "gemini": 1000000,
+    "deepseek": 1000000,
+    "default": 1000000
+  }
+}
