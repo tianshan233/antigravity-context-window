@@ -5,8 +5,8 @@
 特性：
 - 零第三方依赖，纯 Python 标准库 + Tkinter。
 - 支持 `--self-test` 参数：立即扫描活跃会话并输出精确 JSON 后退出。
-- 左键拖拽记住坐标；单击展开/收起详情面板（含最近趋势柱、一键复制 `/compact`、切换上限、智能前台跟随）。
-- 右键菜单支持刷新、智能前台跟随、重置位置与退出。
+- 左键拖拽记住坐标（支持多显示器）；单击展开/收起详情面板（含最近趋势柱、一键复制 `/compact`、切换上限、智能前台跟随）。
+- 自绘深色右键菜单：开启状态始终清晰显示亮绿色 `✓` 勾选标记，不依赖系统主题。
 """
 
 from __future__ import annotations
@@ -16,7 +16,6 @@ import json
 import os
 import re
 import sys
-import time
 import tkinter as tk
 from pathlib import Path
 
@@ -26,6 +25,77 @@ POS_FILE = RUNTIME_DIR / "hud_pos.json"
 ID_RE = re.compile(r"^[0-9a-f-]{8,}$", re.I)
 
 LIMIT_PRESETS = [0, 128_000, 200_000, 500_000, 1_000_000, 2_000_000]
+
+# Windows API 强类型声明（防止 64 位 Python 下 HWND / HANDLE 被默认 c_int 截断）
+_MUTEX_HANDLE = None
+_WIN32_READY = False
+if os.name == "nt":
+    try:
+        from ctypes import wintypes
+
+        _user32 = ctypes.WinDLL("user32", use_last_error=True)
+        _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+        _user32.GetForegroundWindow.argtypes = []
+        _user32.GetForegroundWindow.restype = wintypes.HWND
+
+        _user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+        _user32.GetAncestor.restype = wintypes.HWND
+
+        _user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+        _user32.GetWindowTextLengthW.restype = ctypes.c_int
+
+        _user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        _user32.GetWindowTextW.restype = ctypes.c_int
+
+        _user32.GetWindowThreadProcessId.argtypes = [
+            wintypes.HWND,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        _user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+
+        _user32.SetWindowPos.argtypes = [
+            wintypes.HWND,
+            wintypes.HWND,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            wintypes.UINT,
+        ]
+        _user32.SetWindowPos.restype = wintypes.BOOL
+
+        _user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+        _user32.GetSystemMetrics.restype = ctypes.c_int
+
+        _kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        _kernel32.OpenProcess.restype = wintypes.HANDLE
+
+        _kernel32.QueryFullProcessImageNameW.argtypes = [
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            wintypes.LPWSTR,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        _kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+
+        _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        _kernel32.CloseHandle.restype = wintypes.BOOL
+
+        _kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+        _kernel32.CreateMutexW.restype = wintypes.HANDLE
+
+        _WIN32_READY = True
+    except Exception:
+        _WIN32_READY = False
+
+GA_ROOT = 2
+GA_ROOTOWNER = 3
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+SWP_NOSIZE = 0x0001
+SWP_NOMOVE = 0x0002
+SWP_NOACTIVATE = 0x0010
+SWP_SHOWWINDOW = 0x0040
 
 
 def _app_data_dir() -> Path:
@@ -163,68 +233,44 @@ def parse_transcript_snapshot(conv_id: str, path: Path, limit_override: int = 0)
     except Exception:
         return None
 
-    entries = []
-    for line in lines:
-        if '"input_tokens"' not in line:
-            continue
-        try:
-            obj = json.loads(line)
-        except Exception:
-            continue
-        if not isinstance(obj, dict) or "input_tokens" not in obj:
-            continue
-        if obj.get("type") not in ("PLANNER_RESPONSE", "CHECKPOINT"):
-            continue
-        uncached = int(obj.get("input_tokens") or 0)
-        cached = int(obj.get("cache_read_tokens") or 0)
-        out_tok = int(obj.get("output_tokens") or 0)
-        prompt = uncached + cached
-        used = prompt + out_tok
-        entries.append(
-            {
-                "stepIndex": obj.get("step_index", len(entries)),
-                "type": obj.get("type"),
-                "model": obj.get("model") or "auto",
-                "usedTokens": used,
-                "promptTokens": prompt,
-                "uncachedInputTokens": uncached,
-                "cacheReadTokens": cached,
-                "outputTokens": out_tok,
-                "cacheHitRate": (cached / prompt) if prompt > 0 else 0.0,
-            }
-        )
+    def _extract(raw_lines: list[str]) -> list[dict]:
+        out = []
+        for line in raw_lines:
+            if '"input_tokens"' not in line:
+                continue
+            try:
+                obj = json.loads(line)
+            except Exception:
+                continue
+            if not isinstance(obj, dict) or "input_tokens" not in obj:
+                continue
+            if obj.get("type") not in ("PLANNER_RESPONSE", "CHECKPOINT"):
+                continue
+            uncached = int(obj.get("input_tokens") or 0)
+            cached = int(obj.get("cache_read_tokens") or 0)
+            out_tok = int(obj.get("output_tokens") or 0)
+            prompt = uncached + cached
+            out.append(
+                {
+                    "stepIndex": obj.get("step_index", len(out)),
+                    "type": obj.get("type"),
+                    "model": obj.get("model") or "auto",
+                    "usedTokens": prompt + out_tok,
+                    "promptTokens": prompt,
+                    "uncachedInputTokens": uncached,
+                    "cacheReadTokens": cached,
+                    "outputTokens": out_tok,
+                    "cacheHitRate": (cached / prompt) if prompt > 0 else 0.0,
+                }
+            )
+        return out
 
+    entries = _extract(lines)
     if not entries and size > tail_bytes:
-        # 极端情况尾部全是工具输出，全量扫描兜底
         try:
-            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-            for line in lines:
-                if '"input_tokens"' not in line:
-                    continue
-                try:
-                    obj = json.loads(line)
-                except Exception:
-                    continue
-                if isinstance(obj, dict) and "input_tokens" in obj and obj.get("type") in ("PLANNER_RESPONSE", "CHECKPOINT"):
-                    uncached = int(obj.get("input_tokens") or 0)
-                    cached = int(obj.get("cache_read_tokens") or 0)
-                    out_tok = int(obj.get("output_tokens") or 0)
-                    prompt = uncached + cached
-                    entries.append(
-                        {
-                            "stepIndex": obj.get("step_index", len(entries)),
-                            "type": obj.get("type"),
-                            "model": obj.get("model") or "auto",
-                            "usedTokens": prompt + out_tok,
-                            "promptTokens": prompt,
-                            "uncachedInputTokens": uncached,
-                            "cacheReadTokens": cached,
-                            "outputTokens": out_tok,
-                            "cacheHitRate": (cached / prompt) if prompt > 0 else 0.0,
-                        }
-                    )
+            entries = _extract(path.read_text(encoding="utf-8", errors="replace").splitlines())
         except Exception:
-            pass
+            entries = []
 
     if not entries:
         return None
@@ -264,53 +310,137 @@ def collect_self_test() -> dict:
     return {"ok": True, "snapshot": snap}
 
 
-def _foreground_info() -> tuple[int, str, str]:
-    """返回前台窗口的 (pid, 可执行文件名小写, 窗口标题)。"""
+def _query_process_name_by_pid(pid: int) -> str:
+    """根据 PID 查询可执行文件名（小写），64 位安全。"""
+    if not _WIN32_READY or pid <= 0:
+        return ""
+    handle = _kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle:
+        return ""
     try:
-        user32 = ctypes.windll.user32
-        kernel32 = ctypes.windll.kernel32
-        hwnd = user32.GetForegroundWindow()
-        if not hwnd:
-            return 0, "", ""
-
-        buf = ctypes.create_unicode_buffer(256)
-        user32.GetWindowTextW(hwnd, buf, 256)
-        title = buf.value or ""
-
-        pid_val = ctypes.c_ulong(0)
-        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid_val))
-        pid = int(pid_val.value)
-
-        exe_name = ""
-        if pid:
-            # PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-            handle = kernel32.OpenProcess(0x1000, False, pid)
-            if handle:
-                try:
-                    exe_buf = ctypes.create_unicode_buffer(512)
-                    size = ctypes.c_ulong(512)
-                    if kernel32.QueryFullProcessImageNameW(handle, 0, exe_buf, ctypes.byref(size)):
-                        exe_name = Path(exe_buf.value).name.lower()
-                finally:
-                    kernel32.CloseHandle(handle)
-        return pid, exe_name, title
+        exe_buf = ctypes.create_unicode_buffer(1024)
+        size = wintypes.DWORD(len(exe_buf))
+        if _kernel32.QueryFullProcessImageNameW(handle, 0, exe_buf, ctypes.byref(size)):
+            return Path(exe_buf.value).name.lower()
     except Exception:
-        return 0, "", ""
+        pass
+    finally:
+        try:
+            _kernel32.CloseHandle(handle)
+        except Exception:
+            pass
+    return ""
+
+
+def _window_title(hwnd: int) -> str:
+    if not _WIN32_READY or not hwnd:
+        return ""
+    try:
+        length = _user32.GetWindowTextLengthW(hwnd)
+        if length <= 0:
+            return ""
+        buf = ctypes.create_unicode_buffer(length + 2)
+        _user32.GetWindowTextW(hwnd, buf, length + 2)
+        return buf.value or ""
+    except Exception:
+        return ""
+
+
+def _window_pid(hwnd: int) -> int:
+    if not _WIN32_READY or not hwnd:
+        return 0
+    try:
+        pid_val = wintypes.DWORD(0)
+        _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid_val))
+        return int(pid_val.value)
+    except Exception:
+        return 0
+
+
+def _foreground_info() -> tuple[set[int], set[str], list[str]]:
+    """返回前台窗口及其根属主窗口的 (pids, exe_names_lower, titles)。"""
+    pids: set[int] = set()
+    exes: set[str] = set()
+    titles: list[str] = []
+    if not _WIN32_READY:
+        return pids, exes, titles
+    try:
+        hwnd = _user32.GetForegroundWindow()
+        if not hwnd:
+            return pids, exes, titles
+        candidates = [hwnd]
+        for flag in (GA_ROOT, GA_ROOTOWNER):
+            anc = _user32.GetAncestor(hwnd, flag)
+            if anc and anc not in candidates:
+                candidates.append(anc)
+        for h in candidates:
+            t = _window_title(h)
+            if t:
+                titles.append(t)
+            p = _window_pid(h)
+            if p:
+                pids.add(p)
+                name = _query_process_name_by_pid(p)
+                if name:
+                    exes.add(name)
+    except Exception:
+        pass
+    return pids, exes, titles
+
+
+def _virtual_screen_bounds(root: tk.Tk) -> tuple[int, int, int, int]:
+    """返回虚拟屏幕边界 (left, top, right, bottom)，支持多显示器。"""
+    if _WIN32_READY:
+        try:
+            vx = int(_user32.GetSystemMetrics(76))  # SM_XVIRTUALSCREEN
+            vy = int(_user32.GetSystemMetrics(77))  # SM_YVIRTUALSCREEN
+            vw = int(_user32.GetSystemMetrics(78))  # SM_CXVIRTUALSCREEN
+            vh = int(_user32.GetSystemMetrics(79))  # SM_CYVIRTUALSCREEN
+            if vw > 0 and vh > 0:
+                return vx, vy, vx + vw, vy + vh
+        except Exception:
+            pass
+    return 0, 0, root.winfo_screenwidth(), root.winfo_screenheight()
+
+
+def _set_win32_topmost_noactivate(widget: tk.Misc) -> None:
+    """在 Windows 下强制置顶并显示，不抢占当前应用输入焦点。"""
+    if not _WIN32_READY:
+        return
+    try:
+        widget.update_idletasks()
+        raw_id = widget.winfo_id()
+        hwnd = _user32.GetAncestor(raw_id, GA_ROOT) or raw_id
+        _user32.SetWindowPos(
+            hwnd,
+            wintypes.HWND(-1),  # HWND_TOPMOST
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        )
+    except Exception:
+        pass
 
 
 class ContextHudApp:
     def __init__(self) -> None:
         self.root = tk.Tk()
+        self.root.title("Antigravity Context HUD")
         self.root.overrideredirect(True)
         self.root.attributes("-topmost", True)
         self.root.attributes("-alpha", 0.93)
         self.root.configure(bg="#181b22")
 
         self.smart_hide = False
+        self._hidden = False
+        self._pos = self._default_pos()
         self.limit_idx = 0
         self.last_sig: tuple[str, float, int, int] | None = None
         self.last_snap: dict | None = None
         self.detail_win: tk.Toplevel | None = None
+        self.menu_win: tk.Toplevel | None = None
         self._drag_start = (0, 0)
         self._win_start = (0, 0)
         self._moved = False
@@ -358,20 +488,6 @@ class ContextHudApp:
         self.bar_canvas.pack(fill="x", side="bottom")
         self.bar_rect = self.bar_canvas.create_rectangle(0, 0, 0, 3, fill="#34d399", width=0)
 
-        # 右键菜单
-        self.smart_hide_var = tk.BooleanVar(value=self.smart_hide)
-        self.menu = tk.Menu(self.root, tearoff=0, bg="#1f232c", fg="#eef2f7", activebackground="#2f3644")
-        self.menu.add_command(label="立即刷新", command=self.force_refresh)
-        self.menu.add_command(label="复制 /compact", command=self.copy_compact)
-        self.menu.add_checkbutton(
-            label="智能隐身（仅Antigravity前台显示）",
-            variable=self.smart_hide_var,
-            command=self._on_menu_smart_hide,
-        )
-        self.menu.add_command(label="重置悬浮窗到右上角", command=self.reset_position)
-        self.menu.add_separator()
-        self.menu.add_command(label="退出悬浮窗", command=self.quit_app)
-
         for w in (self.frame, top, self.lbl_icon, self.lbl_main, self.lbl_cache, self.bar_canvas):
             w.bind("<ButtonPress-1>", self._on_press)
             w.bind("<B1-Motion>", self._on_drag)
@@ -379,7 +495,8 @@ class ContextHudApp:
             w.bind("<Button-3>", self._on_right_click)
 
         self._load_position()
-        self.root.after(100, self._tick)
+        self.root.after(80, self._data_tick)
+        self.root.after(200, self._visibility_tick)
 
     def _default_pos(self) -> tuple[int, int]:
         sw = self.root.winfo_screenwidth()
@@ -392,23 +509,27 @@ class ContextHudApp:
                 d = json.loads(POS_FILE.read_text(encoding="utf-8"))
                 self.smart_hide = bool(d.get("smart_hide", False))
                 px, py = int(d.get("x", x)), int(d.get("y", y))
-                sw = self.root.winfo_screenwidth()
-                sh = self.root.winfo_screenheight()
-                if 0 <= px <= sw - 80 and 0 <= py <= sh - 40:
+                vl, vt, vr, vb = _virtual_screen_bounds(self.root)
+                if vl <= px <= vr - 80 and vt <= py <= vb - 36:
                     x, y = px, py
         except Exception:
             pass
-        self.smart_hide_var.set(self.smart_hide)
+        self._pos = (x, y)
         self.root.geometry(f"+{x}+{y}")
 
     def _save_position(self) -> None:
         try:
+            if not self._hidden and self.root.state() != "withdrawn":
+                cx, cy = self.root.winfo_x(), self.root.winfo_y()
+                vl, vt, vr, vb = _virtual_screen_bounds(self.root)
+                if vl <= cx <= vr - 40 and vt <= cy <= vb - 24:
+                    self._pos = (cx, cy)
             RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
             POS_FILE.write_text(
                 json.dumps(
                     {
-                        "x": self.root.winfo_x(),
-                        "y": self.root.winfo_y(),
+                        "x": self._pos[0],
+                        "y": self._pos[1],
                         "smart_hide": self.smart_hide,
                     },
                     ensure_ascii=False,
@@ -420,24 +541,19 @@ class ContextHudApp:
 
     def reset_position(self) -> None:
         x, y = self._default_pos()
+        self._pos = (x, y)
         self.root.geometry(f"+{x}+{y}")
         self._save_position()
+        if self.detail_win is not None:
+            self._position_detail()
 
-    def _apply_smart_hide_change(self) -> None:
-        self.smart_hide_var.set(self.smart_hide)
+    def toggle_smart_hide(self) -> None:
+        self.smart_hide = not self.smart_hide
         self._save_position()
         if not self.smart_hide:
             self._show_hud()
         if self.detail_win is not None:
             self._render_detail()
-
-    def _on_menu_smart_hide(self) -> None:
-        self.smart_hide = bool(self.smart_hide_var.get())
-        self._apply_smart_hide_change()
-
-    def toggle_smart_hide(self) -> None:
-        self.smart_hide = not self.smart_hide
-        self._apply_smart_hide_change()
 
     def copy_compact(self) -> None:
         self.root.clipboard_clear()
@@ -450,10 +566,12 @@ class ContextHudApp:
         self._refresh_data()
 
     def quit_app(self) -> None:
+        self._close_menu()
         self._save_position()
         self.root.destroy()
 
     def _on_press(self, event: tk.Event) -> None:
+        self._close_menu()
         self._drag_start = (event.x_root, event.y_root)
         self._win_start = (self.root.winfo_x(), self.root.winfo_y())
         self._moved = False
@@ -465,6 +583,7 @@ class ContextHudApp:
             self._moved = True
         if self._moved:
             nx, ny = self._win_start[0] + dx, self._win_start[1] + dy
+            self._pos = (nx, ny)
             self.root.geometry(f"+{nx}+{ny}")
             if self.detail_win is not None:
                 self._position_detail()
@@ -475,21 +594,139 @@ class ContextHudApp:
         else:
             self._toggle_detail()
 
+    # ---------- 自绘深色右键菜单（亮绿 ✓ 常显，解决 Windows 原生菜单暗色下看不清对钩的问题） ----------
+    def _close_menu(self) -> None:
+        if self.menu_win is not None:
+            try:
+                self.menu_win.destroy()
+            except Exception:
+                pass
+            self.menu_win = None
+
+    def _on_menu_focus_out(self, _event: tk.Event) -> None:
+        def _check() -> None:
+            if self.menu_win is None:
+                return
+            try:
+                focused = self.menu_win.focus_get()
+                if focused is None or focused.winfo_toplevel() != self.menu_win:
+                    self._close_menu()
+            except Exception:
+                self._close_menu()
+
+        self.root.after(30, _check)
+
     def _on_right_click(self, event: tk.Event) -> None:
-        try:
-            self.menu.tk_popup(event.x_root, event.y_root)
-        finally:
-            self.menu.grab_release()
+        self._close_menu()
+
+        menu = tk.Toplevel(self.root)
+        menu.overrideredirect(True)
+        menu.attributes("-topmost", True)
+        menu.attributes("-alpha", 0.97)
+        menu.configure(bg="#1d212a", highlightbackground="#3b4354", highlightthickness=1)
+        self.menu_win = menu
+
+        body = tk.Frame(menu, bg="#1d212a", padx=4, pady=4)
+        body.pack(fill="both", expand=True)
+
+        def add_item(
+            label: str,
+            action,
+            checked: bool | None = None,
+            fg: str = "#eef2f7",
+        ) -> None:
+            row = tk.Frame(body, bg="#1d212a", cursor="hand2")
+            row.pack(fill="x", pady=1)
+
+            mark_text = "✓" if checked is True else ""
+            mark_fg = "#34d399" if checked is True else "#64748b"
+            lbl_mark = tk.Label(
+                row,
+                text=mark_text,
+                width=2,
+                anchor="center",
+                bg="#1d212a",
+                fg=mark_fg,
+                font=("Segoe UI", 10, "bold"),
+                cursor="hand2",
+            )
+            lbl_mark.pack(side="left", padx=(4, 2), pady=4)
+
+            lbl_text = tk.Label(
+                row,
+                text=label,
+                anchor="w",
+                bg="#1d212a",
+                fg=fg,
+                font=("Microsoft YaHei UI", 9),
+                padx=2,
+                pady=4,
+                cursor="hand2",
+            )
+            lbl_text.pack(side="left", fill="x", expand=True, padx=(0, 10))
+
+            def on_enter(_e) -> None:
+                for w in (row, lbl_mark, lbl_text):
+                    w.configure(bg="#2b3242")
+
+            def on_leave(_e) -> None:
+                for w in (row, lbl_mark, lbl_text):
+                    w.configure(bg="#1d212a")
+
+            def on_click(_e) -> None:
+                self._close_menu()
+                action()
+
+            for w in (row, lbl_mark, lbl_text):
+                w.bind("<Enter>", on_enter)
+                w.bind("<Leave>", on_leave)
+                w.bind("<ButtonRelease-1>", on_click)
+
+        def add_sep() -> None:
+            tk.Frame(body, height=1, bg="#2f3646").pack(fill="x", padx=6, pady=4)
+
+        add_item("立即刷新", self.force_refresh)
+        add_item("复制 /compact", self.copy_compact)
+        add_item(
+            "智能隐身（仅Antigravity前台显示）",
+            self.toggle_smart_hide,
+            checked=self.smart_hide,
+        )
+        add_item("重置悬浮窗到右上角", self.reset_position)
+        add_sep()
+        add_item("退出悬浮窗", self.quit_app, fg="#f87171")
+
+        menu.update_idletasks()
+        mw = menu.winfo_reqwidth()
+        mh = menu.winfo_reqheight()
+        vl, vt, vr, vb = _virtual_screen_bounds(self.root)
+        mx = event.x_root
+        my = event.y_root
+        if mx + mw > vr - 6:
+            mx = max(vl + 6, vr - mw - 6)
+        if my + mh > vb - 6:
+            my = max(vt + 6, my - mh)
+        menu.geometry(f"+{mx}+{my}")
+
+        menu.bind("<Escape>", lambda _e: self._close_menu())
+        menu.bind("<FocusOut>", self._on_menu_focus_out)
+        menu.lift()
+        menu.focus_force()
 
     def _position_detail(self) -> None:
         if self.detail_win is None:
             return
         self.root.update_idletasks()
+        self.detail_win.update_idletasks()
         x = self.root.winfo_x()
         y = self.root.winfo_y() + self.root.winfo_height() + 4
-        sw = self.root.winfo_screenwidth()
-        if x + 280 > sw:
-            x = max(8, sw - 288)
+        dw = max(280, self.detail_win.winfo_reqwidth())
+        dh = max(140, self.detail_win.winfo_reqheight())
+        vl, vt, vr, vb = _virtual_screen_bounds(self.root)
+        if x + dw > vr - 8:
+            x = max(vl + 8, vr - dw - 8)
+        if y + dh > vb - 8:
+            y = max(vt + 8, self.root.winfo_y() - dh - 4)
         self.detail_win.geometry(f"+{x}+{y}")
 
     def _toggle_detail(self) -> None:
@@ -517,7 +754,7 @@ class ContextHudApp:
             child.destroy()
 
         snap = self.last_snap
-        box = tk.Frame(self.detail_win, bg="#1d212a", padx=12, pady=10, width=272)
+        box = tk.Frame(self.detail_win, bg="#1d212a", padx=12, pady=10, width=280)
         box.pack(fill="both", expand=True)
 
         if not snap:
@@ -569,8 +806,16 @@ class ContextHudApp:
             bg="#262b36", fg="#34d399", bd=0, padx=7, pady=3, font=("Microsoft YaHei UI", 8), cursor="hand2"
         ).pack(side="left", padx=(0, 4))
         tk.Button(
-            btn_row, text="隐藏" if not self.smart_hide else "常显", command=self.toggle_smart_hide,
-            bg="#262b36", fg="#9aa3b2", bd=0, padx=7, pady=3, font=("Microsoft YaHei UI", 8), cursor="hand2"
+            btn_row,
+            text="✓ 智能隐身" if self.smart_hide else "智能隐身:关",
+            command=self.toggle_smart_hide,
+            bg="#262b36",
+            fg="#34d399" if self.smart_hide else "#9aa3b2",
+            bd=0,
+            padx=7,
+            pady=3,
+            font=("Microsoft YaHei UI", 8),
+            cursor="hand2",
         ).pack(side="left", padx=(0, 4))
         tk.Button(
             btn_row, text="退出", command=self.quit_app,
@@ -615,49 +860,74 @@ class ContextHudApp:
             self._position_detail()
 
     def _show_hud(self) -> None:
-        if self.root.state() == "withdrawn":
-            self.root.deiconify()
-        # Windows 下 overrideredirect 窗口恢复后需重设 topmost 并置前，否则可能被主窗口遮挡
+        if not self._hidden and self.root.state() != "withdrawn":
+            return
+        self._hidden = False
+        self.root.geometry(f"+{self._pos[0]}+{self._pos[1]}")
+        self.root.deiconify()
         self.root.attributes("-topmost", True)
         self.root.lift()
+        _set_win32_topmost_noactivate(self.root)
 
     def _hide_hud(self) -> None:
-        if self.root.state() != "withdrawn":
-            self.root.withdraw()
-            if self.detail_win is not None:
+        if self._hidden and self.root.state() == "withdrawn":
+            return
+        self._save_position()
+        self._close_menu()
+        if self.detail_win is not None:
+            try:
                 self.detail_win.destroy()
-                self.detail_win = None
+            except Exception:
+                pass
+            self.detail_win = None
+        self.root.withdraw()
+        self._hidden = True
 
     def _check_smart_visibility(self) -> None:
         if not self.smart_hide:
+            if self._hidden:
+                self._show_hud()
             return
-        pid, exe_name, title = _foreground_info()
-        lower = title.lower()
-        is_self = pid == os.getpid()
-        is_game = ("原神" in title) or ("genshin" in lower)
-        is_agy = is_self or ("antigravity" in exe_name) or ("antigravity" in lower)
-        if is_game or ((exe_name or title) and not is_agy):
-            self._hide_hud()
-        else:
+        # 右键菜单打开时保持显示，避免操作中断
+        if self.menu_win is not None:
+            return
+        pids, exes, titles = _foreground_info()
+        # 无法获取前台窗口（例如刚切换焦点瞬间）时不误隐藏
+        if not pids and not exes and not titles:
+            return
+        is_self = os.getpid() in pids
+        is_agy = (
+            is_self
+            or any("antigravity" in e for e in exes)
+            or any("antigravity" in t.lower() for t in titles)
+        )
+        if is_agy:
             self._show_hud()
+        else:
+            self._hide_hud()
 
-    def _tick(self) -> None:
+    def _visibility_tick(self) -> None:
         self._check_smart_visibility()
+        self.root.after(250, self._visibility_tick)
+
+    def _data_tick(self) -> None:
         self._refresh_data()
-        self.root.after(1200, self._tick)
+        self.root.after(1200, self._data_tick)
 
     def run(self) -> None:
         self.root.mainloop()
 
 
 def _acquire_single_instance() -> bool:
-    if os.name != "nt":
+    global _MUTEX_HANDLE
+    if not _WIN32_READY:
         return True
     try:
-        kernel32 = ctypes.windll.kernel32
-        handle = kernel32.CreateMutexW(None, False, "Local\\AntigravityContextHudMutex")
-        if handle and kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+        handle = _kernel32.CreateMutexW(None, False, "Local\\AntigravityContextHudMutex")
+        if handle and ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+            _kernel32.CloseHandle(handle)
             return False
+        _MUTEX_HANDLE = handle
     except Exception:
         pass
     return True
