@@ -359,10 +359,15 @@ class ContextHudApp:
         self.bar_rect = self.bar_canvas.create_rectangle(0, 0, 0, 3, fill="#34d399", width=0)
 
         # 右键菜单
+        self.smart_hide_var = tk.BooleanVar(value=self.smart_hide)
         self.menu = tk.Menu(self.root, tearoff=0, bg="#1f232c", fg="#eef2f7", activebackground="#2f3644")
         self.menu.add_command(label="立即刷新", command=self.force_refresh)
         self.menu.add_command(label="复制 /compact", command=self.copy_compact)
-        self.menu.add_command(label="切换智能隐身（仅Antigravity前台显示）", command=self.toggle_smart_hide)
+        self.menu.add_checkbutton(
+            label="智能隐身（仅Antigravity前台显示）",
+            variable=self.smart_hide_var,
+            command=self._on_menu_smart_hide,
+        )
         self.menu.add_command(label="重置悬浮窗到右上角", command=self.reset_position)
         self.menu.add_separator()
         self.menu.add_command(label="退出悬浮窗", command=self.quit_app)
@@ -393,6 +398,7 @@ class ContextHudApp:
                     x, y = px, py
         except Exception:
             pass
+        self.smart_hide_var.set(self.smart_hide)
         self.root.geometry(f"+{x}+{y}")
 
     def _save_position(self) -> None:
@@ -417,11 +423,21 @@ class ContextHudApp:
         self.root.geometry(f"+{x}+{y}")
         self._save_position()
 
-    def toggle_smart_hide(self) -> None:
-        self.smart_hide = not self.smart_hide
+    def _apply_smart_hide_change(self) -> None:
+        self.smart_hide_var.set(self.smart_hide)
         self._save_position()
         if not self.smart_hide:
             self._show_hud()
+        if self.detail_win is not None:
+            self._render_detail()
+
+    def _on_menu_smart_hide(self) -> None:
+        self.smart_hide = bool(self.smart_hide_var.get())
+        self._apply_smart_hide_change()
+
+    def toggle_smart_hide(self) -> None:
+        self.smart_hide = not self.smart_hide
+        self._apply_smart_hide_change()
 
     def copy_compact(self) -> None:
         self.root.clipboard_clear()
