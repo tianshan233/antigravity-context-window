@@ -17,7 +17,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import math
 import os
 import sys
 import time
@@ -128,47 +130,99 @@ def _resolve_transcript_path(payload: dict) -> Path | None:
     return None
 
 
-def _compact_token_entry(obj: dict) -> dict:
+def _safe_nonneg_int(val) -> int | None:
+    if val is None or val == "":
+        return 0
+    if isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return val if val >= 0 else None
+    if isinstance(val, float):
+        return int(round(val)) if (math.isfinite(val) and val >= 0) else None
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return 0
+        try:
+            f = float(s)
+        except Exception:
+            return None
+        return int(round(f)) if (math.isfinite(f) and f >= 0) else None
+    return None
+
+
+def _compact_token_entry(obj: dict) -> dict | None:
+    inp = _safe_nonneg_int(obj.get("input_tokens"))
+    cache_read = _safe_nonneg_int(obj.get("cache_read_tokens"))
+    out_tok = _safe_nonneg_int(obj.get("output_tokens"))
+    if inp is None or cache_read is None or out_tok is None:
+        return None
     return {
         "step_index": obj.get("step_index"),
         "type": obj.get("type"),
         "model": obj.get("model"),
-        "input_tokens": int(obj.get("input_tokens") or 0),
-        "cache_read_tokens": int(obj.get("cache_read_tokens") or 0),
-        "output_tokens": int(obj.get("output_tokens") or 0),
+        "input_tokens": inp,
+        "cache_read_tokens": cache_read,
+        "output_tokens": out_tok,
     }
+
+
+def _file_fingerprint(f, offset: int) -> tuple[str, str]:
+    """计算文件头部（最多 4KB）与指定游标前（最多 512B）的 SHA-256 指纹，用于识别重写/替换。"""
+    f.seek(0)
+    prefix = f.read(min(4096, max(0, offset)))
+    prefix_hash = hashlib.sha256(prefix).hexdigest()
+    tail_len = min(512, max(0, offset))
+    if tail_len > 0:
+        f.seek(offset - tail_len)
+        boundary = f.read(tail_len)
+    else:
+        boundary = b""
+    boundary_hash = hashlib.sha256(boundary).hexdigest()
+    return prefix_hash, boundary_hash
 
 
 def _scan_transcript_incremental(
     path: Path,
     conv_state: dict,
-) -> tuple[int | None, dict | None, int]:
-    """按字节游标增量扫描 transcript.jsonl，避免长工具轮次反复全量读取。"""
+) -> tuple[int | None, dict | None, int, bool, str, str]:
+    """按字节游标增量扫描 transcript.jsonl；复用前验证内容指纹，避免同长重写漏扫。"""
     st = path.stat()
     size = st.st_size
     path_str = str(path)
 
     prev_path = str(conv_state.get("scanPath") or "")
-    prev_offset = int(conv_state.get("scanOffset") or 0)
-    use_incremental = (
-        prev_path == path_str
-        and 0 < prev_offset <= size
-    )
+    try:
+        prev_offset = int(conv_state.get("scanOffset") or 0)
+    except Exception:
+        prev_offset = 0
+    prev_prefix_hash = str(conv_state.get("scanPrefixHash") or "")
+    prev_boundary_hash = str(conv_state.get("scanBoundaryHash") or "")
 
-    if use_incremental:
-        last_user_step = conv_state.get("lastUserStep")
-        cached_tok = conv_state.get("lastTokenEntry")
-        last_token_entry = cached_tok if isinstance(cached_tok, dict) else None
-        start_offset = prev_offset
-    else:
-        last_user_step = None
-        last_token_entry = None
-        start_offset = 0
-
-    new_offset = start_offset
     with path.open("rb") as f:
-        if start_offset > 0:
-            f.seek(start_offset)
+        use_incremental = False
+        if (
+            prev_path == path_str
+            and 0 < prev_offset <= size
+            and prev_prefix_hash
+            and prev_boundary_hash
+        ):
+            cur_prefix, cur_boundary = _file_fingerprint(f, prev_offset)
+            if cur_prefix == prev_prefix_hash and cur_boundary == prev_boundary_hash:
+                use_incremental = True
+
+        if use_incremental:
+            last_user_step = conv_state.get("lastUserStep")
+            cached_tok = conv_state.get("lastTokenEntry")
+            last_token_entry = cached_tok if isinstance(cached_tok, dict) else None
+            start_offset = prev_offset
+        else:
+            last_user_step = None
+            last_token_entry = None
+            start_offset = 0
+
+        new_offset = start_offset
+        f.seek(start_offset)
         while True:
             raw_line = f.readline()
             if not raw_line:
@@ -195,14 +249,25 @@ def _scan_transcript_incremental(
             if obj.get("type") == "USER_INPUT" and "step_index" in obj:
                 last_user_step = obj["step_index"]
             if "input_tokens" in obj and obj.get("type") in ("PLANNER_RESPONSE", "CHECKPOINT"):
-                last_token_entry = _compact_token_entry(obj)
+                compacted = _compact_token_entry(obj)
+                if compacted is not None:
+                    last_token_entry = compacted
 
-    return last_user_step, last_token_entry, new_offset
+        new_prefix_hash, new_boundary_hash = _file_fingerprint(f, new_offset)
+
+    return (
+        last_user_step,
+        last_token_entry,
+        new_offset,
+        not use_incremental,
+        new_prefix_hash,
+        new_boundary_hash,
+    )
 
 
 @contextmanager
-def _state_lock(state_file: Path, timeout_sec: float = 2.5) -> Iterator[None]:
-    """跨平台文件锁，保护 active_state.json 的完整读-改-写过程。"""
+def _state_lock(state_file: Path, timeout_sec: float = 2.5) -> Iterator[bool]:
+    """跨平台文件锁，保护 active_state.json 的完整读-改-写过程。超时返回 False 供调用方安全跳过写入。"""
     state_file.parent.mkdir(parents=True, exist_ok=True)
     lock_path = state_file.parent / f"{state_file.name}.lock"
     lock_fp = lock_path.open("a+b")
@@ -238,7 +303,7 @@ def _state_lock(state_file: Path, timeout_sec: float = 2.5) -> Iterator[None]:
                     if time.monotonic() >= deadline:
                         break
                     time.sleep(0.015)
-        yield
+        yield acquired
     finally:
         if acquired:
             try:
@@ -321,7 +386,11 @@ def _handle(payload: dict) -> dict:
     cfg = _load_config()
     state_file = _state_dir() / "active_state.json"
 
-    with _state_lock(state_file):
+    with _state_lock(state_file) as acquired:
+        if not acquired:
+            # 获取状态锁超时：安全跳过本次更新，严禁无锁写入覆盖并发会话的状态或游标
+            return {"decision": "allow"} if event_name == "Stop" else {}
+
         state = _load_state(state_file)
         now_ts = time.time()
         now_iso = datetime.now(timezone.utc).isoformat()
@@ -341,10 +410,38 @@ def _handle(payload: dict) -> dict:
         sessions = state.setdefault("sessions", {})
         conv_state = dict(sessions.get(conv_id, {})) if conv_id else {}
 
-        last_user_step, last_tok, new_offset = _scan_transcript_incremental(transcript_path, conv_state)
+        (
+            last_user_step,
+            last_tok,
+            new_offset,
+            did_full_rescan,
+            new_prefix_hash,
+            new_boundary_hash,
+        ) = _scan_transcript_incremental(transcript_path, conv_state)
         conv_state["transcriptPath"] = str(transcript_path)
         conv_state["scanPath"] = str(transcript_path)
         conv_state["scanOffset"] = new_offset
+        conv_state["scanPrefixHash"] = new_prefix_hash
+        conv_state["scanBoundaryHash"] = new_boundary_hash
+
+        if did_full_rescan:
+            if last_user_step is None:
+                conv_state.pop("lastUserStep", None)
+                conv_state.pop("lastShownUserStep", None)
+            if last_tok is None:
+                for stale_key in (
+                    "lastTokenEntry",
+                    "usedTokens",
+                    "limitTokens",
+                    "model",
+                    "cacheHitRate",
+                    "warned",
+                    "comfortWarned",
+                    "lastAlertBucket",
+                    "lastShownUserStep",
+                ):
+                    conv_state.pop(stale_key, None)
+
         if last_user_step is not None:
             conv_state["lastUserStep"] = last_user_step
         if last_tok is not None:

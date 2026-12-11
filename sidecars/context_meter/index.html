@@ -411,7 +411,11 @@ let selectedConvId = initialConvId;
 let followActive = !initialConvId;
 let limitOverride = 0;
 let loadSeq = 0;
+let inFlightLoadKey = null;
 let hudSupported = true;
+let hudRunning = false;
+let hudToggling = false;
+let hudProbeError = '';
 
 const $ = (id) => document.getElementById(id);
 
@@ -493,13 +497,35 @@ function renderChart(history, limitTokens) {
 function renderContext(d) {
   $('btn-follow').classList.toggle('active', followActive);
   if (!d || !d.exists) {
+    if (followActive && d && d.conversationId) {
+      selectedConvId = d.conversationId;
+    }
+    const fallbackLimit = limitOverride > 0
+      ? limitOverride
+      : Number(d?.config?.model_limits?.default || 1000000);
+    $('model-tag').textContent = '-';
     $('used-big').textContent = '0';
-    $('limit-sub').textContent = '/ 1.0M';
-    $('pct-badge').textContent = '0%';
-    $('bar-fill').style.width = '0%';
+    $('limit-sub').textContent = '/ ' + fmtTok(fallbackLimit);
+    const badge = $('pct-badge');
+    badge.textContent = '0%';
+    badge.className = 'pct-badge pct-ok';
+    const fill = $('bar-fill');
+    fill.style.width = '0%';
+    fill.style.background = 'linear-gradient(90deg, #10b981, var(--cyan))';
+    $('comfort-tick').hidden = true;
     $('remaining-txt').textContent = '当前会话尚未产生模型调用';
+    $('comfort-txt').textContent = '';
     $('checkpoint-note').hidden = true;
-    renderChart([], 1000000);
+    $('m-hit').textContent = '-';
+    $('m-cached').textContent = '缓存读取 -';
+    $('m-uncached').textContent = '-';
+    $('m-prompt').textContent = '总输入 -';
+    $('m-output').textContent = '-';
+    $('m-turns').textContent = '轮次 -';
+    $('m-cum').textContent = '-';
+    $('m-cp').textContent = '压缩 0 次';
+    $('chart-tip').textContent = '悬停柱条查看每一步的上下文与缓存详情';
+    renderChart([], fallbackLimit);
     return;
   }
 
@@ -612,8 +638,19 @@ function renderConversations(listData) {
   });
 }
 
-async function loadAll() {
+function currentSelectionKey() {
+  return `${followActive ? '1' : '0'}:${followActive ? '' : selectedConvId}:${limitOverride}`;
+}
+
+async function loadAll(options = {}) {
+  const isPoll = Boolean(options && options.isPoll);
+  const selKey = currentSelectionKey();
+  // 同一选择条件下合并进行中的定时轮询，避免慢请求被周期性 loadSeq 递增判过期而永久饿死
+  if (isPoll && inFlightLoadKey === selKey) {
+    return;
+  }
   const seq = ++loadSeq;
+  inFlightLoadKey = selKey;
   try {
     const params = new URLSearchParams();
     if (followActive) {
@@ -638,11 +675,17 @@ async function loadAll() {
     if (listData) renderConversations(listData);
   } catch (err) {
     console.error('loadAll error:', err);
+  } finally {
+    if (seq === loadSeq) {
+      inFlightLoadKey = null;
+    }
   }
 }
 
-function renderHudBtn(running, supported = hudSupported) {
+function renderHudBtn(running = hudRunning, supported = hudSupported, probeErr = hudProbeError) {
   hudSupported = supported !== false;
+  hudRunning = Boolean(running);
+  hudProbeError = String(probeErr || '');
   const btn = $('btn-hud');
   if (!hudSupported) {
     btn.classList.remove('active');
@@ -651,18 +694,31 @@ function renderHudBtn(running, supported = hudSupported) {
     btn.title = '桌面悬浮条快捷开关当前仅支持 Windows 平台';
     return;
   }
-  btn.disabled = false;
-  btn.classList.toggle('active', Boolean(running));
-  btn.textContent = running ? '📌 悬浮条: 开' : '📌 桌面悬浮条';
+  btn.disabled = hudToggling;
+  btn.classList.toggle('active', hudRunning);
+  if (hudToggling) {
+    btn.textContent = '📌 切换中…';
+    btn.title = '正在切换桌面悬浮条状态，请稍候';
+    return;
+  }
+  if (hudProbeError) {
+    btn.textContent = '📌 悬浮条: 状态未知';
+    btn.title = `HUD 状态探测失败 (${hudProbeError})，可点击重试`;
+    return;
+  }
+  btn.textContent = hudRunning ? '📌 悬浮条: 开' : '📌 桌面悬浮条';
   btn.title = '在桌面右上角开启/关闭置顶迷你进度胶囊';
 }
 
 async function syncHudStatus() {
+  if (hudToggling) return;
   try {
     const res = await fetch('/api/hud');
+    if (hudToggling) return;
     if (res.ok) {
       const d = await res.json();
-      renderHudBtn(d.running, d.supported !== false);
+      if (hudToggling) return;
+      renderHudBtn(d.running, d.supported !== false, d.ok === false ? (d.error || 'probe-failed') : '');
     }
   } catch {
     // 忽略瞬时探测异常
@@ -670,9 +726,9 @@ async function syncHudStatus() {
 }
 
 $('btn-hud').addEventListener('click', async () => {
-  if (!hudSupported) return;
-  const btn = $('btn-hud');
-  btn.disabled = true;
+  if (!hudSupported || hudToggling) return;
+  hudToggling = true;
+  renderHudBtn(hudRunning, hudSupported, '');
   try {
     const fetcher = window.sidecar?.fetch || ((u, o) => fetch(u, {
       ...o,
@@ -684,24 +740,27 @@ $('btn-hud').addEventListener('click', async () => {
     });
     if (res.ok) {
       const d = await res.json();
-      renderHudBtn(d.running, d.supported !== false);
+      hudSupported = d.supported !== false;
+      hudRunning = Boolean(d.running);
+      hudProbeError = d.ok === false ? (d.error || 'toggle-failed') : '';
     }
   } finally {
-    if (hudSupported) btn.disabled = false;
+    hudToggling = false;
+    renderHudBtn(hudRunning, hudSupported, hudProbeError);
   }
 });
 
 $('btn-follow').addEventListener('click', () => {
   followActive = !followActive;
-  loadAll();
+  loadAll({ isPoll: false });
 });
 
-$('btn-refresh').addEventListener('click', loadAll);
+$('btn-refresh').addEventListener('click', () => loadAll({ isPoll: false }));
 
 $('conv-select').addEventListener('change', (e) => {
   followActive = false;
   selectedConvId = e.target.value;
-  loadAll();
+  loadAll({ isPoll: false });
 });
 
 $('limit-pills').querySelectorAll('.limit-pill').forEach((btn) => {
@@ -709,13 +768,13 @@ $('limit-pills').querySelectorAll('.limit-pill').forEach((btn) => {
     limitOverride = Number(btn.dataset.limit || 0);
     $('limit-pills').querySelectorAll('.limit-pill').forEach((b) => b.classList.remove('active'));
     btn.classList.add('active');
-    loadAll();
+    loadAll({ isPoll: false });
   });
 });
 
-loadAll();
+loadAll({ isPoll: false });
 syncHudStatus();
-setInterval(loadAll, 1500);
+setInterval(() => loadAll({ isPoll: true }), 1500);
 setInterval(syncHudStatus, 5000);
 </script>
 </body>

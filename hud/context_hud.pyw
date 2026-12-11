@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import ctypes
 import json
+import math
 import os
 import re
 import sys
@@ -236,10 +237,13 @@ def _find_latest_transcript() -> tuple[str, Path] | None:
     if active and ID_RE.match(str(active.get("activeConversationId", ""))):
         cid = str(active["activeConversationId"])
         tp_raw = str(active.get("activeTranscriptPath") or "").strip()
-        if tp_raw and cid in tp_raw:
-            tp = Path(tp_raw)
-        else:
-            tp = brain / cid / ".system_generated" / "logs" / "transcript.jsonl"
+        default_tp = brain / cid / ".system_generated" / "logs" / "transcript.jsonl"
+        tp = default_tp
+        if tp_raw:
+            cand = Path(tp_raw)
+            # 接受 Hook 显式保存的合法 .jsonl 路径（避免依赖路径命名或 Windows 大小写）
+            if cand.suffix.lower() == ".jsonl" and cand.is_file():
+                tp = cand
         try:
             act_ts = float(active.get("updatedTs", 0))
             if latest_pair is None or act_ts >= latest_mtime - 2.0:
@@ -249,11 +253,37 @@ def _find_latest_transcript() -> tuple[str, Path] | None:
     return latest_pair
 
 
-def parse_transcript_snapshot(conv_id: str, path: Path, limit_override: int = 0) -> dict | None:
+def _safe_nonneg_int(val) -> int | None:
+    if val is None or val == "":
+        return 0
+    if isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return val if val >= 0 else None
+    if isinstance(val, float):
+        return int(round(val)) if (math.isfinite(val) and val >= 0) else None
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return 0
+        try:
+            f = float(s)
+        except Exception:
+            return None
+        return int(round(f)) if (math.isfinite(f) and f >= 0) else None
+    return None
+
+
+def parse_transcript_snapshot_result(
+    conv_id: str, path: Path, limit_override: int = 0
+) -> tuple[str, dict | None]:
+    """读取并解析会话日志，明确区分 ('ok', snap) / ('empty', None) / ('error', None)。"""
     try:
         st = path.stat()
+    except FileNotFoundError:
+        return ("empty", None)
     except Exception:
-        return None
+        return ("error", None)
 
     cfg = _load_config()
     size = st.st_size
@@ -267,8 +297,10 @@ def parse_transcript_snapshot(conv_id: str, path: Path, limit_override: int = 0)
             else:
                 raw = f.read().decode("utf-8", errors="replace")
                 lines = raw.splitlines()
+    except FileNotFoundError:
+        return ("empty", None)
     except Exception:
-        return None
+        return ("error", None)
 
     def _extract(raw_lines: list[str]) -> list[dict]:
         out = []
@@ -283,9 +315,11 @@ def parse_transcript_snapshot(conv_id: str, path: Path, limit_override: int = 0)
                 continue
             if obj.get("type") not in ("PLANNER_RESPONSE", "CHECKPOINT"):
                 continue
-            uncached = int(obj.get("input_tokens") or 0)
-            cached = int(obj.get("cache_read_tokens") or 0)
-            out_tok = int(obj.get("output_tokens") or 0)
+            uncached = _safe_nonneg_int(obj.get("input_tokens"))
+            cached = _safe_nonneg_int(obj.get("cache_read_tokens"))
+            out_tok = _safe_nonneg_int(obj.get("output_tokens"))
+            if uncached is None or cached is None or out_tok is None:
+                continue
             prompt = uncached + cached
             out.append(
                 {
@@ -306,34 +340,44 @@ def parse_transcript_snapshot(conv_id: str, path: Path, limit_override: int = 0)
     if not entries and size > tail_bytes:
         try:
             entries = _extract(path.read_text(encoding="utf-8", errors="replace").splitlines())
+        except FileNotFoundError:
+            return ("empty", None)
         except Exception:
-            entries = []
+            return ("error", None)
 
     if not entries:
-        return None
+        return ("empty", None)
 
     last = entries[-1]
     model = str(last["model"])
     limit_tok = _resolve_limit(model, cfg, limit_override)
     used_tok = int(last["usedTokens"])
-    return {
-        "conversationId": conv_id,
-        "transcriptPath": str(path),
-        "mtime": st.st_mtime,
-        "size": st.st_size,
-        "model": model,
-        "usedTokens": used_tok,
-        "limitTokens": limit_tok,
-        "usageRatio": used_tok / float(limit_tok),
-        "uncachedInputTokens": last["uncachedInputTokens"],
-        "cacheReadTokens": last["cacheReadTokens"],
-        "outputTokens": last["outputTokens"],
-        "cacheHitRate": last["cacheHitRate"],
-        "isPostCheckpoint": last["type"] == "CHECKPOINT",
-        "warnRatio": float(cfg.get("warn_ratio", 0.75)),
-        "comfortTokens": int(cfg.get("comfort_tokens", 300_000)),
-        "recentSteps": entries[-10:],
-    }
+    return (
+        "ok",
+        {
+            "conversationId": conv_id,
+            "transcriptPath": str(path),
+            "mtime": st.st_mtime,
+            "size": st.st_size,
+            "model": model,
+            "usedTokens": used_tok,
+            "limitTokens": limit_tok,
+            "usageRatio": used_tok / float(limit_tok),
+            "uncachedInputTokens": last["uncachedInputTokens"],
+            "cacheReadTokens": last["cacheReadTokens"],
+            "outputTokens": last["outputTokens"],
+            "cacheHitRate": last["cacheHitRate"],
+            "isPostCheckpoint": last["type"] == "CHECKPOINT",
+            "warnRatio": float(cfg.get("warn_ratio", 0.75)),
+            "comfortTokens": int(cfg.get("comfort_tokens", 300_000)),
+            "recentSteps": entries[-10:],
+        },
+    )
+
+
+def parse_transcript_snapshot(conv_id: str, path: Path, limit_override: int = 0) -> dict | None:
+    _status, snap = parse_transcript_snapshot_result(conv_id, path, limit_override)
+    return snap
 
 
 def collect_self_test() -> dict:
@@ -941,17 +985,23 @@ class ContextHudApp:
         try:
             st = tp.stat()
             sig = (conv_id, st.st_mtime, st.st_size, limit_ov)
-        except Exception:
+        except FileNotFoundError:
             sig = (conv_id, -1.0, -1, limit_ov)
             if sig != self.last_sig:
                 self.last_sig = sig
                 self._reset_empty_ui("等待首笔账单…")
             return
+        except Exception:
+            # 短暂共享读锁等 OSError 时不缓存签名，留待下轮自动重试
+            return
 
         if sig == self.last_sig:
             return
-        snap = parse_transcript_snapshot(conv_id, tp, limit_ov)
-        if not snap:
+        status, snap = parse_transcript_snapshot_result(conv_id, tp, limit_ov)
+        if status == "error":
+            # 遇到短暂文件共享冲突等读取失败时不缓存 sig，保持现状并在下次轮询自动重试
+            return
+        if status != "ok" or not snap:
             self.last_sig = sig
             self._reset_empty_ui("等待首笔账单…")
             return

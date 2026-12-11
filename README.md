@@ -52,7 +52,7 @@
 
 ### 方式一：下载 Release 压缩包（推荐，无需 Git）
 
-1. 前往 [Releases](https://github.com/tianshan233/antigravity-context-window/releases) 下载最新的 `context-window-v1.1.0.zip`（或最新正式版）。
+1. 前往 [Releases](https://github.com/tianshan233/antigravity-context-window/releases) 下载最新的 `context-window-v1.1.1.zip`（或最新正式版）。
 2. 解压到 Antigravity 插件目录：
    - **Windows**：`%USERPROFILE%\.gemini\config\plugins\context-window`
    - **macOS / Linux**：`~/.gemini/config/plugins/context-window`
@@ -128,8 +128,10 @@ context-window/
 │   └── context_meter/               # Sidecar 辅助面板（Node.js + Web UI）
 │       ├── sidecar.json
 │       ├── package.json
+│       ├── core.mjs                 # 单飞退避标题缓存、分块日志解析与 HUD 控制核心
 │       ├── main.mjs
 │       └── index.html
+├── tests/                           # Node.js & Python 自动化回归测试
 └── skills/
     └── context-window/
         └── SKILL.md                 # /context-window 技能说明

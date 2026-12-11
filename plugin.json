@@ -2,7 +2,7 @@
   "name": "context-window",
   "displayName": "Context Window Meter",
   "description": "实时可视化 Antigravity 当前对话上下文窗口占用、前缀缓存命中率、每步 Token 增长曲线与压缩预警。",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "查看当前对话的上下文窗口占用明细",
